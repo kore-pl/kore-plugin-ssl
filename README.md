@@ -296,7 +296,8 @@ tar tzf dist/ssl-0.8.1.tar.gz | head -1   # 必须是 info.json
   无后台定时器、无插件间直连、外部命令只用于 ACME。
 - `tests/fault/`：四类故障注入（kill / timeout / disk-full / cgroup-limit）
   驱动真实方法，断言错误码、关键词与"不落半成品"，附无故障对照组与真实
-  握手超时探测。
+  握手超时探测。故障经 `certs.NewService(certs.Options{Fault: ...})` 构造参数
+  注入，生产二进制不读任何故障环境变量。
 - `tests/e2e/`：真实插件二进制 + UDS 的完整闭环（见 `doc.go`）。
 
 ## 依赖

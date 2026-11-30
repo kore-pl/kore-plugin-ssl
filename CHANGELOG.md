@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- 故障注入收敛为**仅测试可注入**：删除 `loadConfig` 中读取 `KORE_FAULT` 环境变量的分支，
+  `config.fault` 生产恒为空，只能由测试以构造参数
+  （`certs.NewService(certs.Options{Fault: ...})`）注入；生产二进制不再有任何故障
+  环境变量入口。G-20 语义不变，`tests/fault/` 保持全绿。
+
 ## [0.8.1] - 2026-11-26
 
 ### 新增
