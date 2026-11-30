@@ -186,10 +186,10 @@ const (
 	FaultCgroupLimit FaultKind = "cgroup-limit"
 )
 
-// Fault 是故障注入模式，取环境变量 KORE_FAULT；空值表示不注入。
+// Fault 是故障注入模式，仅供测试以构造参数注入；生产恒为空，不读环境变量。
 type Fault string
 
-// ParseFault 把环境变量字符串收敛为受控 Fault 枚举；未知值不静默吞掉，
+// ParseFault 把字符串收敛为受控 Fault 枚举；未知值不静默吞掉，
 // 交由 faultError 返回 E_INVALID（不伪装成正常路径）。
 func ParseFault(raw string) Fault { return Fault(raw) }
 

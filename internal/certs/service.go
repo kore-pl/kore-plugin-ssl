@@ -6,7 +6,8 @@ import (
 )
 
 // Options 是服务构造参数。Dir 为空时回退 KORE_SSL_CERT_DIR / 默认目录；
-// Fault 只由运行期 KORE_FAULT 注入；VerifyTimeout/Now 供测试替换，生产留零值。
+// Fault 仅供测试以构造参数注入（生产恒为空、不读环境变量）；
+// VerifyTimeout/Now 供测试替换，生产留零值。
 type Options struct {
 	Dir string
 	// MetaDir 覆盖插件元数据目录（backups/bindings/acme）；空则按 $KORE_PLUGIN_DATA/ssl
