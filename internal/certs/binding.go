@@ -101,6 +101,9 @@ type SiteActionParams struct {
 	CertPath   string `json:"cert_path,omitempty"`
 	KeyPath    string `json:"key_path,omitempty"`
 	ForceHTTPS *bool  `json:"force_https,omitempty"`
+	// TLSPort 是站点 TLS 监听端口（site.bindSSL 的 tls_port）；省略时 site 侧
+	// 保留该站点原有端口或默认 443。部署编排必须显式带上，才能让回读用同一端口。
+	TLSPort *int `json:"tls_port,omitempty"`
 }
 
 // SiteAction 是「站点侧要做的事」的建议载荷：plugin / method / params 与内核

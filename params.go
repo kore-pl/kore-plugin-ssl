@@ -298,3 +298,48 @@ func parseHTTPSStatusParams(raw json.RawMessage) (httpsStatusParams, *certs.Cert
 	}
 	return p, nil
 }
+
+// deployApplyParams 是 ssl.deploy.apply 的入参：name 必填，sites 空则按归属登记展开。
+type deployApplyParams struct {
+	Name      string   `json:"name"`
+	Sites     []string `json:"sites"`
+	HTTPSPort int      `json:"https_port"`
+	Force     bool     `json:"force"`
+}
+
+// deployRetryParams 是 ssl.deploy.retry 的入参：name 空则处理全部到点失败项。
+type deployRetryParams struct {
+	Name      string `json:"name"`
+	HTTPSPort int    `json:"https_port"`
+	Force     bool   `json:"force"`
+}
+
+// deployStatusParams 是 ssl.deploy.status 的入参（无字段，保留形状校验）。
+type deployStatusParams struct{}
+
+// parseDeployApplyParams 校验 ssl.deploy.apply 入参形状并反序列化。
+func parseDeployApplyParams(raw json.RawMessage) (deployApplyParams, *certs.CertError) {
+	var p deployApplyParams
+	if perr := unmarshalParams(raw, &p, "ssl.deploy.apply"); perr != nil {
+		return p, perr
+	}
+	return p, nil
+}
+
+// parseDeployRetryParams 校验 ssl.deploy.retry 入参形状并反序列化。
+func parseDeployRetryParams(raw json.RawMessage) (deployRetryParams, *certs.CertError) {
+	var p deployRetryParams
+	if perr := unmarshalParams(raw, &p, "ssl.deploy.retry"); perr != nil {
+		return p, perr
+	}
+	return p, nil
+}
+
+// parseDeployStatusParams 校验 ssl.deploy.status 入参形状（不接受数组/标量）。
+func parseDeployStatusParams(raw json.RawMessage) (deployStatusParams, *certs.CertError) {
+	var p deployStatusParams
+	if perr := unmarshalParams(raw, &p, "ssl.deploy.status"); perr != nil {
+		return p, perr
+	}
+	return p, nil
+}

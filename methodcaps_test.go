@@ -21,6 +21,7 @@ var expectedMethods = map[string]string{
 	"bind.list":           "system:read",
 	"https.status":        "system:read",
 	"acme.builtin.status": "system:read",
+	"deploy.status":       "system:read",
 	// 写 / 管理：落盘证书、签发、覆盖续期、调用外部客户端、登记归属。
 	"import":             "system:admin",
 	"selfsign":           "system:admin",
@@ -35,6 +36,8 @@ var expectedMethods = map[string]string{
 	"acme.builtin.issue": "system:admin",
 	"acme.builtin.renew": "system:admin",
 	"acme.auto":          "system:admin",
+	"deploy.apply":       "system:admin",
+	"deploy.retry":       "system:admin",
 	// 统一配置面板契约（config.get 只读、config.set 管理）。
 	"config.get": "system:read",
 	"config.set": "system:admin",

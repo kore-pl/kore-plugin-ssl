@@ -59,6 +59,7 @@ func businessVerb(method, id string) (string, bool) {
 		"bind.set", "bind.remove", "bind.list", "https.status",
 		"acme.builtin.issue", "acme.builtin.renew", "acme.builtin.status", "acme.auto",
 		"https.enforce", "https.unenforce",
+		"deploy.apply", "deploy.status", "deploy.retry",
 		"config.get", "config.set":
 		return verb, true
 	default:
@@ -315,6 +316,42 @@ func handleSSLVerb(verb string, params json.RawMessage, cfg config, svc *certs.S
 		}
 		result, cerr := svc.HTTPSStatus(certs.HTTPSStatusRequest{
 			Domain: p.Domain, HTTPPort: p.HTTPPort, HTTPSPort: p.HTTPSPort,
+		})
+		if cerr != nil {
+			return toProtocolError(cerr)
+		}
+		response.Result = encode(result)
+		return nil
+	case "deploy.apply":
+		p, perr := parseDeployApplyParams(params)
+		if perr != nil {
+			return toProtocolError(perr)
+		}
+		result, cerr := svc.DeployApply(certs.DeployApplyRequest{
+			Name: p.Name, Sites: p.Sites, HTTPSPort: p.HTTPSPort, Force: p.Force,
+		})
+		if cerr != nil {
+			return toProtocolError(cerr)
+		}
+		response.Result = encode(result)
+		return nil
+	case "deploy.status":
+		if _, perr := parseDeployStatusParams(params); perr != nil {
+			return toProtocolError(perr)
+		}
+		result, cerr := svc.DeployStatus()
+		if cerr != nil {
+			return toProtocolError(cerr)
+		}
+		response.Result = encode(result)
+		return nil
+	case "deploy.retry":
+		p, perr := parseDeployRetryParams(params)
+		if perr != nil {
+			return toProtocolError(perr)
+		}
+		result, cerr := svc.DeployRetry(certs.DeployRetryRequest{
+			Name: p.Name, HTTPSPort: p.HTTPSPort, Force: p.Force,
 		})
 		if cerr != nil {
 			return toProtocolError(cerr)

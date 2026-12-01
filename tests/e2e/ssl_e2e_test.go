@@ -418,7 +418,149 @@ func TestSSLPluginE2E(t *testing.T) {
 	}
 	t.Logf("E2E_LIST_FINAL %s", finalRaw)
 
-	// --- 14. shutdown：优雅退出，退出码 0 ---
+	// --- 14. 部署编排（0.9.0）：三方法协议契约 + 三态裁决 ---
+	// 先给自签证书登记归属，再 apply：无通道驱动时 driver=admin-session 且产出 site 载荷，
+	// 回读由真实 TLS 服务提供（站点域名用自签证书覆盖的 127.0.0.1 不合法，故用显式 sites
+	// 指向本机回环并在回读阶段失败——这里验收的是"失败必须如实，不许报成功"）。
+	bindRaw := mustCall(t, conn, "e2e-bind-for-deploy", "ssl.bind.set", map[string]any{
+		"cert": "test.kore.local", "site": "www.kore.local",
+	})
+	var bound struct {
+		Binding struct {
+			Cert string `json:"cert"`
+			Site string `json:"site"`
+		} `json:"binding"`
+	}
+	if err := json.Unmarshal([]byte(bindRaw), &bound); err != nil {
+		t.Fatalf("解析 bind.set 失败: %v (%s)", err, bindRaw)
+	}
+	if bound.Binding.Cert != "test.kore.local" || bound.Binding.Site != "www.kore.local" {
+		t.Fatalf("归属登记不符: %s", bindRaw)
+	}
+
+	deployRaw := mustCall(t, conn, "e2e-deploy-apply", "ssl.deploy.apply", map[string]any{
+		"name": "test.kore.local",
+	})
+	var applied struct {
+		Cert   string `json:"cert"`
+		State  string `json:"state"`
+		Driver string `json:"driver"`
+		Sites  []struct {
+			Site     string `json:"site"`
+			State    string `json:"state"`
+			Reason   string `json:"reason"`
+			NextStep string `json:"next_step"`
+			Reloaded bool   `json:"reloaded"`
+		} `json:"sites"`
+		Steps []struct {
+			Kind     string `json:"kind"`
+			Plugin   string `json:"plugin"`
+			Method   string `json:"method"`
+			ActionID string `json:"action_id"`
+		} `json:"steps"`
+		Retry struct {
+			Attempts    int    `json:"attempts"`
+			MaxAttempts int    `json:"max_attempts"`
+			NextRetryAt string `json:"next_retry_at"`
+			LastError   string `json:"last_error"`
+		} `json:"retry"`
+		Hint string `json:"hint"`
+	}
+	if err := json.Unmarshal([]byte(deployRaw), &applied); err != nil {
+		t.Fatalf("解析 deploy.apply 失败: %v (%s)", err, deployRaw)
+	}
+	if applied.Cert != "test.kore.local" || applied.Driver != "admin-session" {
+		t.Fatalf("部署结果不符（应为 admin-session 驱动）: %s", deployRaw)
+	}
+	// 站点域名 www.kore.local 未监听 → 必须 deploy_failed + 可读原因 + 下一步，绝不报成功。
+	if applied.State != "deploy_failed" {
+		t.Fatalf("未监听站点必须判 deploy_failed，实际 %s: %s", applied.State, deployRaw)
+	}
+	if len(applied.Sites) != 1 || applied.Sites[0].Reason == "" || applied.Sites[0].NextStep == "" {
+		t.Fatalf("失败必须带原因与下一步: %s", deployRaw)
+	}
+	if applied.Sites[0].Reloaded {
+		t.Fatal("未执行 reload 时不允许标 reloaded=true")
+	}
+	if applied.Retry.Attempts != 1 || applied.Retry.NextRetryAt == "" || applied.Retry.MaxAttempts != 5 {
+		t.Fatalf("首次失败应记录 1/5 并给出下次重试时间: %s", deployRaw)
+	}
+	if len(applied.Steps) != 2 {
+		t.Fatalf("应产出 2 步受控通道载荷，实际 %d: %s", len(applied.Steps), deployRaw)
+	}
+	if applied.Steps[0].Kind != "site_bind_ssl" || applied.Steps[0].Plugin != "site" || applied.Steps[0].Method != "site.bindSSL" {
+		t.Fatalf("第 1 步应为 site.bindSSL: %s", deployRaw)
+	}
+	if applied.Steps[1].Kind != "site_root_action" || applied.Steps[1].ActionID != "nginx-reload" {
+		t.Fatalf("第 2 步应为 site 的 nginx-reload: %s", deployRaw)
+	}
+	t.Logf("E2E_DEPLOY_APPLY %s", deployRaw)
+
+	// status：账本可回读，三态计数一致。
+	deployStatusRaw := mustCall(t, conn, "e2e-deploy-status", "ssl.deploy.status", map[string]any{})
+	var deployStatus struct {
+		Count    int `json:"count"`
+		Issued   int `json:"issued"`
+		Deployed int `json:"deployed"`
+		Failed   int `json:"failed"`
+		Retry    struct {
+			NextRetryAt string `json:"next_retry_at"`
+			LastError   string `json:"last_error"`
+		} `json:"retry"`
+		RecommendedTask struct {
+			Plugin   string `json:"plugin"`
+			Method   string `json:"method"`
+			Schedule string `json:"schedule"`
+		} `json:"recommended_task"`
+		Records []struct {
+			Cert  string `json:"cert"`
+			State string `json:"state"`
+		} `json:"records"`
+	}
+	if err := json.Unmarshal([]byte(deployStatusRaw), &deployStatus); err != nil {
+		t.Fatalf("解析 deploy.status 失败: %v (%s)", err, deployStatusRaw)
+	}
+	if deployStatus.Count != 1 || deployStatus.Failed != 1 || deployStatus.Deployed != 0 {
+		t.Fatalf("三态统计不符: %s", deployStatusRaw)
+	}
+	if deployStatus.Retry.NextRetryAt == "" || deployStatus.Retry.LastError == "" {
+		t.Fatalf("status 必须给出下次重试时间与最后错误: %s", deployStatusRaw)
+	}
+	if deployStatus.RecommendedTask.Method != "ssl.deploy.retry" || deployStatus.RecommendedTask.Schedule != "*/15 * * * *" {
+		t.Fatalf("推荐重试任务不符（应替代等次日 24h）: %s", deployStatusRaw)
+	}
+	t.Logf("E2E_DEPLOY_STATUS %s", deployStatusRaw)
+
+	// retry：退避窗口内不重发（skipped），force=true 才真发。
+	retryRaw := mustCall(t, conn, "e2e-deploy-retry", "ssl.deploy.retry", map[string]any{})
+	var retried struct {
+		Checked   int `json:"checked"`
+		Attempted int `json:"attempted"`
+		Skipped   int `json:"skipped"`
+		Entries   []struct {
+			Cert   string `json:"cert"`
+			Action string `json:"action"`
+			Reason string `json:"reason"`
+		} `json:"entries"`
+	}
+	if err := json.Unmarshal([]byte(retryRaw), &retried); err != nil {
+		t.Fatalf("解析 deploy.retry 失败: %v (%s)", err, retryRaw)
+	}
+	if retried.Checked != 1 || retried.Skipped != 1 || retried.Attempted != 0 {
+		t.Fatalf("退避窗口内应跳过而非重发: %s", retryRaw)
+	}
+	if len(retried.Entries) != 1 || !strings.Contains(retried.Entries[0].Reason, "未到重试时间") {
+		t.Fatalf("跳过必须给可读原因: %s", retryRaw)
+	}
+	t.Logf("E2E_DEPLOY_RETRY %s", retryRaw)
+
+	// 未 confirm/不存在证书的部署必须显式失败，不许伪造账本。
+	missing := request(t, conn, "e2e-deploy-missing", "ssl.deploy.apply", map[string]any{"name": "nope.kore.local"})
+	if missing.Error == nil || missing.Error.Code != "E_NOTFOUND" {
+		t.Fatalf("不存在证书应 E_NOTFOUND，得到 %+v", missing.Error)
+	}
+
+	// --- 15. shutdown：优雅退出，退出码 0 ---
 	shutdownResp := request(t, conn, "e2e-shutdown", "kore.shutdown", map[string]any{})
 	if shutdownResp.Error != nil {
 		t.Fatalf("shutdown 失败: %+v", shutdownResp.Error)

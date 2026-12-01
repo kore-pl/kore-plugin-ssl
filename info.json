@@ -1,7 +1,7 @@
 {
   "id": "ssl",
   "name": "TLS 证书管理插件",
-  "version": "0.8.1",
+  "version": "0.9.0",
   "protocol": "kore.plugin.v1",
   "lifecycle": "lazy",
   "depth_level": "production",
@@ -31,7 +31,10 @@
     "ssl.https.enforce": "system:admin",
     "ssl.https.unenforce": "system:admin",
     "ssl.config.get": "system:read",
-    "ssl.config.set": "system:admin"
+    "ssl.config.set": "system:admin",
+    "ssl.deploy.apply": "system:admin",
+    "ssl.deploy.status": "system:read",
+    "ssl.deploy.retry": "system:admin"
   },
   "triggers": [
     "event:cert.renew_due"
@@ -48,5 +51,5 @@
     "web",
     "sec"
   ],
-  "size_bytes": 3219757
+  "size_bytes": 3243663
 }

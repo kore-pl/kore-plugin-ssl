@@ -24,6 +24,10 @@ type Options struct {
 	// 生产留零值（端口 80、域名本身）；分域 DNS 或本地测试替身可显式指定。
 	ACMEPrecheckPort int
 	ACMEPrecheckHost string
+	// DeployReloader 是部署编排的站点受控通道驱动（0.9.0）。
+	// 生产为 nil：插件进程无权执行 site 的 root 动作，编排退化为"产出载荷 + 回读裁决"，
+	// 由管理会话按 steps 执行后回读确认。测试注入可实现端到端编排验证。
+	DeployReloader SiteReloaderFunc
 }
 
 // Service 是 ssl 业务方法层：所有状态都在固定证书目录里，进程内不缓存清单，
@@ -38,6 +42,10 @@ type Service struct {
 	acmePrecheckHost string
 	// bindMu 串行化站点归属登记的读改写：同一进程内多请求并发时不丢更新。
 	bindMu sync.Mutex
+	// deployMu 串行化部署账本的读改写与逐站点下发，避免并发重复 reload。
+	deployMu sync.Mutex
+	// deployReloader 是注入的站点受控通道驱动；nil 表示由管理会话执行。
+	deployReloader SiteReloaderFunc
 }
 
 // NewService 构造服务；空参数得到"默认目录 + 无故障注入"的生产实例。
@@ -54,6 +62,7 @@ func NewService(opts Options) *Service {
 		acmeTools:        opts.ACMETools,
 		acmePrecheckPort: opts.ACMEPrecheckPort,
 		acmePrecheckHost: opts.ACMEPrecheckHost,
+		deployReloader:   opts.DeployReloader,
 	}
 }
 

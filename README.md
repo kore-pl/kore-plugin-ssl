@@ -37,15 +37,38 @@ kore 的 TLS 证书管理插件（M5 批 1 · 生产级）：证书扫描解析�
 | `ssl.https.unenforce` | `{domain}` | 只清除本仓登记（不影响站点配置与其它域名；幂等） |
 | `ssl.https.status` | `{domain, http_port?, https_port?}` | `{https:{reachable,matched,...}, http:{status_code,location,redirects_to_https}, force_https, verdict, site_action, hint}` |
 | `ssl.acme.builtin.issue` | `{domain, alt_names?, email?, ca?, directory_url?, webroot?, key_type?, skip_precheck?, confirm:true}` | 内置 ACME 签发：证书/私钥/链路径 + 有效期 + 链长度（需 confirm） |
-| `ssl.acme.builtin.renew` | `{name?}` | 续期所有到期的 ACME 证书（自动续期开启后才工作）：`{renewed, skipped, failed, certs[]}` |
+| `ssl.acme.builtin.renew` | `{name?}` | 续期所有到期的 ACME 证书（自动续期开启后才工作）：签发层 `{renewed, skipped, failed}` + 部署层 `{deployed, issued, deploy_failed, certs[]}`；每条结果带 `state` 与 `deploy` 回读结论 |
 | `ssl.acme.builtin.status` | 无 | 只读状态：证书目录/来源、CA、directory、webroot、EAB 是否配置（脱敏）、自动续期、最近审计、CA 预设 |
 | `ssl.acme.auto` | `{enabled?, days_before?, ca?, directory_url?, webroot?, email?, key_type?, eab_kid?, eab_hmac_key?, clear_eab?, confirm:true}` | 保存 ACME 配置 + 自动续期开关；开启时返回联网警告与待创建的内核任务 |
+| `ssl.deploy.apply` | `{name, sites?, https_port?, force?}` | 部署到站点并**回读确认**：`{state(issued/deployed/deploy_failed), driver, sites[], steps[], retry{attempts,max_attempts,next_retry_at,last_error}, hint}`；`sites` 为空时按归属登记展开 |
+| `ssl.deploy.status` | 无 | 部署账本视图：`{records[], count, issued, deployed, failed, retry{...}, recommended_task, hint}`（只读，不探测不下发） |
+| `ssl.deploy.retry` | `{name?, https_port?, force?}` | 按退避窗口重试 `deploy_failed` 条目：`{checked, attempted, deployed, failed, skipped, entries[], hint}`；`force=true` 忽略窗口 |
 
 `ssl.list` 条目字段：`domain / domains(SAN+CN) / file / not_before / not_after /
 days_left / issuer / subject / serial / is_ca / key_type / key_bits /
 chain_length / fingerprint_sha256 / self_signed / source / expired /
 expiring_soon / error`。`days_left` 向上取整（刚签发的 365 天证书显示 365），
 过期证书为负值并按 `expired=true` 标记；`< 30` 天标记 `expiring_soon=true`。
+
+### 续期后部署：三态裁决（0.9.0）
+
+续期只覆盖证书文件；nginx 不 reload 就还在用旧证书。`site.bindSSL` 在 vhost 字节
+未变时短路（`reload_skipped=true`），所以「重新绑一次」不会让新证书生效——这正是
+「续期成功但浏览器还是旧证书」的成因。本插件因此把部署做成**必须回读**的编排：
+
+| 状态 | 判据 | 用户看到 |
+| --- | --- | --- |
+| `issued` | 证书已落盘，未部署或无绑定站点 | 已签发 · 未部署（给出下一步） |
+| `deployed` | TLS 握手取到的叶子 serial + SHA-256 指纹与盘上一致 | 已部署生效 |
+| `deploy_failed` | 尝试过但握手不可达 / 指纹仍是旧证书 / 通道不可用 | 部署失败（原因 + 怎么办 + 下次重试时间） |
+
+边界不变：本仓不写任何 web 服务器配置、不在插件进程里 exec nginx（G-13）。reload
+只能经 site 的受控通道，所以编排产出 `steps`（`site.bindSSL` 对齐路径 + site 的
+`nginx-reload`）；进程有权执行时 `driver=plugin-channel` 直接执行，否则
+`driver=admin-session` 由管理会话执行后重新 apply 回读。
+
+失败重试：1h/2h/4h/8h 指数退避、上限 5 次，超限写告警并停止自动重试（不再等
+次日 24h）。`ssl.deploy.status` 可查已试次数、下次重试时间与最后错误。
 
 证书目录扫描 `*.crt` 与 `*.pem`：`*.key` 不扫描，`*.chain.pem` 作为叶子证书的
 附属链计入 `chain_length` 而不单独列出；同一证书以多个文件名重复存放时按

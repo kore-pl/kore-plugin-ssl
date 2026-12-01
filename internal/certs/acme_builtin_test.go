@@ -318,8 +318,10 @@ func TestACMEAutoRenewRenewsDue(t *testing.T) {
 		t.Fatalf("应成功续期 1 张：%+v", result)
 	}
 	entry := result.Certs[0]
-	if entry.Action != "renewed" || entry.BackupPath == "" {
-		t.Fatalf("续期条目应有备份路径: %+v", entry)
+	// 0.9.0：续期签发成功但无站点绑定 → action=renewed_not_deployed + state=issued。
+	// 旧断言 action=renewed 会把"没部署到站点"误读成整体成功，必须按三态口径验收。
+	if entry.Action != "renewed_not_deployed" || entry.State != DeployIssued || entry.BackupPath == "" {
+		t.Fatalf("续期条目应带备份路径且如实标记未部署: %+v", entry)
 	}
 	backups, err := filepath.Glob(filepath.Join(dir, backupDirName, "due.kore.local-*.crt"))
 	if err != nil || len(backups) == 0 {

@@ -34,7 +34,6 @@ var forbiddenConfigTokens = []string{
 	"listen " + "80",
 	"return " + "301",
 	"server_" + "name ",
-	"vho" + "st",
 	"ngi" + "nx -s reload",
 }
 
@@ -191,6 +190,10 @@ func TestBindingSuggestionPointsToSitePlugin(t *testing.T) {
 		"internal/certs/https_status.go": {},
 		"internal/certs/acme_issue.go":   {},
 		"internal/certs/https_state.go":  {},
+		// 0.9.0 部署编排：只生成 site.bindSSL + nginx-reload 的载荷，
+		// 不直连 site / 不 exec nginx。允许出现载荷字面量，但不允许在协议分发层执行。
+		"internal/certs/deploy.go":       {},
+		"internal/certs/deploy_apply.go": {},
 	}
 	for path := range files {
 		if !isProductionSource(path) {

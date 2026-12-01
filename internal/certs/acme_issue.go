@@ -313,6 +313,10 @@ func normalizeIssueDomains(domain string, altNames []string) ([]string, *CertErr
 }
 
 // ACMERenewEntry 是单张证书的续期结果。
+//
+// 三态裁决（0.9.0）：State 是**证书整个生命周期**的结论，Action 只描述签发这一步。
+// 续期成功但部署未确认时 Action=renewed_not_deployed + State=deploy_failed，
+// 调用方与前端据此不会把"替换了文件"读成"站点已经生效"。
 type ACMERenewEntry struct {
 	Name       string `json:"name"`
 	Action     string `json:"action"`
@@ -321,6 +325,21 @@ type ACMERenewEntry struct {
 	CertPath   string `json:"cert_path,omitempty"`
 	NotAfter   string `json:"not_after,omitempty"`
 	DaysLeft   int    `json:"days_left"`
+	// State 是 issued / deployed / deploy_failed 三态之一。
+	State string `json:"state"`
+	// Deploy 是部署编排的结论（含逐站点回读、退避状态与待执行步骤）。
+	Deploy *RenewDeployOutcome `json:"deploy,omitempty"`
+}
+
+// RenewDeployOutcome 是续期后部署编排的结论（与 DeployApplyResult 同源的裁剪视图）。
+type RenewDeployOutcome struct {
+	State  string             `json:"state"`
+	Driver string             `json:"driver,omitempty"`
+	Sites  []DeploySiteStatus `json:"sites"`
+	Steps  []DeployStep       `json:"steps"`
+	Retry  RetryStatus        `json:"retry"`
+	Reason string             `json:"reason,omitempty"`
+	Hint   string             `json:"hint"`
 }
 
 // ACMEBuiltinRenewRequest 是 ssl.acme.builtin.renew 的入参：可只续一张（name），缺省续全部。
@@ -329,17 +348,25 @@ type ACMEBuiltinRenewRequest struct {
 }
 
 // ACMEBuiltinRenewResult 是批量续期结果。
+//
+// 计数分两层（0.9.0）：Renewed/Failed/Skipped 描述**签发**这一步；
+// Deployed/Issued/DeployFailed 描述**部署到站点**这一步。两层分开是刻意的——
+// 把「签发成功」直接当「续期成功」正是用户看到假成功的根因。
 type ACMEBuiltinRenewResult struct {
-	AutoRenew  bool             `json:"auto_renew"`
-	DaysBefore int              `json:"days_before"`
-	Checked    int              `json:"checked"`
-	Due        int              `json:"due"`
-	Renewed    int              `json:"renewed"`
-	Skipped    int              `json:"skipped"`
-	Failed     int              `json:"failed"`
-	Certs      []ACMERenewEntry `json:"certs"`
-	NextRunAt  string           `json:"next_run_at"`
-	Hint       string           `json:"hint"`
+	AutoRenew  bool `json:"auto_renew"`
+	DaysBefore int  `json:"days_before"`
+	Checked    int  `json:"checked"`
+	Due        int  `json:"due"`
+	Renewed    int  `json:"renewed"`
+	Skipped    int  `json:"skipped"`
+	Failed     int  `json:"failed"`
+	// Deployed / Issued / DeployFailed 是部署层三态计数（与 Renewed 正交）。
+	Deployed     int              `json:"deployed"`
+	Issued       int              `json:"issued"`
+	DeployFailed int              `json:"deploy_failed"`
+	Certs        []ACMERenewEntry `json:"certs"`
+	NextRunAt    string           `json:"next_run_at"`
+	Hint         string           `json:"hint"`
 }
 
 // ACMEBuiltinRenew 是 scheduler 入口：自动续期开启时才工作，续期所有到期 ACME 证书。
@@ -399,8 +426,16 @@ func (s *Service) ACMEBuiltinRenew(req ACMEBuiltinRenewRequest) (*ACMEBuiltinRen
 	for _, info := range due {
 		entry := s.renewOneACMECert(info, settings)
 		switch entry.Action {
-		case "renewed":
+		case "renewed", "renewed_not_deployed":
+			// 签发/续期确实成功；是否部署生效由 entry.State 与 entry.Deploy 单独裁决。
 			result.Renewed++
+			if entry.State == DeployDeployed {
+				result.Deployed++
+			} else if entry.State == DeployFailed {
+				result.DeployFailed++
+			} else {
+				result.Issued++
+			}
 		case "failed":
 			result.Failed++
 		default:
@@ -408,8 +443,8 @@ func (s *Service) ACMEBuiltinRenew(req ACMEBuiltinRenewRequest) (*ACMEBuiltinRen
 		}
 		result.Certs = append(result.Certs, entry)
 	}
-	result.Hint = fmt.Sprintf("到期 %d 张：成功 %d / 失败 %d（失败项保留旧证书，旧证书未被覆盖）",
-		result.Due, result.Renewed, result.Failed)
+	result.Hint = fmt.Sprintf("到期 %d 张：签发成功 %d / 签发失败 %d；站点已生效 %d / 待部署 %d / 部署失败 %d（签发失败项保留旧证书）",
+		result.Due, result.Renewed, result.Failed, result.Deployed, result.Issued, result.DeployFailed)
 	if result.Failed > 0 && result.Renewed == 0 {
 		return result, newCertHintError(codeUpstream,
 			fmt.Sprintf("%d 张到期证书全部续期失败，旧证书保持不变", result.Failed),
@@ -463,7 +498,46 @@ func (s *Service) renewOneACMECert(info CertInfo, settings acmeSettings) ACMERen
 	entry.NotAfter = out.NotAfter
 	entry.DaysLeft = out.DaysLeft
 	s.appendACMEAudit(acmeAuditEntry{Action: "renew", CA: settings.CA, Directory: session.dirURL, Domain: info.Domain, Result: "ok"})
+	// 续期成功 ≠ 站点生效（0.9.0）：立即走部署编排并回读裁决，把三步状态写进同一结果。
+	// 部署未确认时把 action 降级为 renewed_not_deployed——不允许用 "renewed" 掩盖
+	// "站点还在用旧证书"这个 P0 假成功。
+	deploy := s.deployAfterRenew(info.Domain)
+	entry.Deploy = deploy
+	entry.State = deploy.State
+	if deploy.State != DeployDeployed {
+		entry.Action = "renewed_not_deployed"
+		entry.Reason = deploy.Hint
+	}
 	return entry
+}
+
+// deployAfterRenew 在续期落盘后执行部署编排，并把服务端判定折算成部署结论。
+//
+// 为什么放在续期回调里而不是只留一个独立方法：续期是"证书换了文件"的唯一入口，
+// 从这一刻起站点就必须被重新加载；把它做成可选的外部步骤正是 P0 假成功的成因。
+// 部署异常不影响"签发已成功"这个事实，所以失败不改变 renewed 的落盘与备份，
+// 只把整体状态裁决成 deploy_failed 并把原因/下一步带给调用方。
+func (s *Service) deployAfterRenew(domain string) *RenewDeployOutcome {
+	applied, perr := s.DeployApply(DeployApplyRequest{Name: domain})
+	if perr != nil {
+		return &RenewDeployOutcome{
+			State:  DeployFailed,
+			Reason: truncateReason(perr.Message),
+			Hint:   "证书已续期落盘，但部署编排未能执行：" + perr.Message + "；按 hint 处置后调 ssl.deploy.apply 重试",
+		}
+	}
+	outcome := &RenewDeployOutcome{
+		State:  applied.State,
+		Driver: applied.Driver,
+		Sites:  applied.Sites,
+		Steps:  applied.Steps,
+		Retry:  applied.Retry,
+		Hint:   applied.Hint,
+	}
+	if len(applied.Sites) > 0 {
+		outcome.Reason = applied.Record.LastError
+	}
+	return outcome
 }
 
 // certRenewDomains 从已有证书取续期域名：只取 DNS 名，拒通配符（HTTP-01 不支持）。

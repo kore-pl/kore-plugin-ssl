@@ -2,6 +2,53 @@
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-01
+
+### 新增
+
+- **续期后部署编排 `ssl.deploy.apply` / `ssl.deploy.status` / `ssl.deploy.retry`**：修掉
+  「续期显示成功、站点还在用旧证书」的 P0 假成功（shape-audit-2 §5.4 / P0-1）。
+  - 状态三分：`issued`（已签发未部署）/ `deployed`（回读证明生效）/ `deploy_failed`
+    （尝试过但未生效）。裁决**只认回读**：TLS 握手取对端叶子证书，serial + SHA-256
+    指纹与盘上叶子逐字节比对（`internal/certs/deploy_apply.go`）。
+  - 为什么必须回读而不是看返回值：`site.bindSSL` 在 vhost 字节未变时短路
+    （`reload_skipped=true`），所以「重新绑一次」根本不会让新证书生效；只有握手能证明
+    站点真的换了证书。
+  - 部署步骤产出受控通道载荷：`site.bindSSL`（幂等对齐证书路径，带 `tls_port`）+
+    site 的 `nginx-reload` root 动作（真正让 nginx 重新加载）。本仓仍**不写任何 web
+    服务器配置、不在插件进程里 exec nginx**（G-13）；进程无权执行时
+    `driver=admin-session` 并返回 `steps` 由管理会话执行，执行后重新 apply 回读。
+  - 幂等可重入：已 `deployed` 且盘上指纹未变 → 直接返回，不重复 reload；证书再次
+    续期（指纹变化）→ 自动重新部署。
+- **失败退避重试 `renewRetryPolicy`**：失败按 1h/2h/4h/8h 指数退避、上限 5 次，
+  超限写 `alert_raised` + 可读告警正文并停止自动重试；替代原先「失败等次日 24h」。
+  `ssl.deploy.status` 可查 `attempts / max_attempts / next_retry_at / last_error`，
+  `ssl.deploy.retry` 按窗口重试（`force=true` 立即重试），并给出推荐内核任务
+  `ssl.deploy.retry` @ `*/15 * * * *`（插件无权自建任务，如实返回而非假装创建）。
+- **续期结果携带部署结论**：`ssl.acme.builtin.renew` 的每条结果新增
+  `state` 与 `deploy`（逐站点回读、待执行步骤、退避状态）；签发成功但部署未确认时
+  `action=renewed_not_deployed`，批量结果把「签发」与「部署」两层计数分开
+  （`renewed/failed` 与 `deployed/issued/deploy_failed` 正交），不再用「续期成功」
+  掩盖「站点没生效」。
+- 部署账本 `<元数据目录>/deploy-state.json`（0600，显式 schema，禁 any/object），
+  审计复用 `acme/audit.jsonl`，`action=deploy` 与 `action=renew` 可逐条对账。
+
+### 变更
+
+- 前端 `web/ssl.js`：新增「部署到站点」面板（三态汇总 / 逐站点回读结果 / 重试列 /
+  失败原因与「怎么办」/ 可展开的待执行步骤），证书表新增「部署」「重试」两列与
+  「部署到站点」按钮；续期后自动触发部署并如实转述三态。
+
+### 说明
+
+- `info.json` / `manifest.json` 版本 0.8.1 → 0.9.0（feat → minor）；
+  `method_capabilities` 新增 `ssl.deploy.apply`（admin）/ `ssl.deploy.status`（read）/
+  `ssl.deploy.retry`（admin），与 `methodcaps_test.go` 双向断言同步。
+- 故障、边界与协议验收同步补齐：`tests/fault/deploy_fault_test.go`（四类故障拦截
+  + 不落账本）、`internal/certs/deploy_test.go`（三态/指纹/退避/幂等/真实握手）、
+  `tests/e2e` 部署三方法协议契约。
+
+
 ### Changed
 
 - 故障注入收敛为**仅测试可注入**：删除 `loadConfig` 中读取 `KORE_FAULT` 环境变量的分支，
