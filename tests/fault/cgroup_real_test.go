@@ -1,89 +1,163 @@
 //go:build linux
 
-// 真实 cgroup OOM / 限额对照组：把真实生产签发入口放进 systemd user scope 的
-// 32 MiB cgroup 限额里，由内核 OOM killer 真实杀死内存子进程。断言内核事实
-// （memory.max / memory.swap.max / memory.events oom_kill）、SIGKILL 事实
-// （wait status）、真实签发产物与 scope 零残留，而不是只看测试内构造的错误
-// 文案。真实用例默认跳过，原因见 real_gate_test.go 的 requireRealFault。
+// 真实 cgroup 软限用例（对照组 + 节流存活组）：资源红线是目标，不是斩杀线。
+//
+// 旧实现用 systemd 瞬时 scope 施加 MemoryMax=32M，让 helper 撞上硬限触发内核
+// memcg OOM（被 SIGKILL），并断言 137 / oom_kill≥1。这与「被动被杀在任何情况下
+// 都不允许」冲突。现在只施加 memory.high 软限（公共基础设施见
+// cgroup_softlimit_test.go，启动器见 real_harness_linux_test.go）：
+//  1. 在当前进程所属 cgroup 的可写祖先上直接建委派子树（不经 systemd-run），
+//     memory.max / memory.swap.max 显式钉在 max——内核没有可执行的斩杀线；
+//  2. 启动器先把自己登记进子树，再把软限设为「当前用量 + 4 MiB」后 exec 测试
+//     二进制，保证 helper 从启动起就在软限内；
+//  3. 父测试观测到高水位后把软限升到 64 MiB（仍无硬限），让签发正常完成；
+//  4. 断言 memory.events.high ≥ 1（对照组允许为 0）、oom = oom_kill = 0、
+//     helper exit 0（不得被信号杀）、真实签发产物完整、子树无残留进程。
+//
+// 真实注入仍由 KORE_REAL_FAULT=1 门控，单独验收命令：
+// `KORE_REAL_FAULT=1 go test -count=1 -run TestRealCgroup -v ./tests/fault/`
 package fault
 
 import (
+	"os"
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/pengtang1024/kore-plugin-ssl/internal/certs"
 )
 
-// TestRealCgroupSigningUnderLimit 是对照组：同样的 32 MiB 限额、同样的真实
-// 签发入口，不施加内存压力时必须正常签出并落盘。它证明「限额本身不会弄坏
-// 正常签发」，让 OOM 用例的失败归因只可能是内存压力。
+// TestRealCgroupSigningUnderLimit 是对照组：同样的委派子树与软限启动路径、
+// 同样的真实签发入口，helper 只签发、不额外分配大内存。它证明「软限基础设施
+// 本身不会弄坏正常签发」，让节流用例的失败归因只可能是内存压力。
 func TestRealCgroupSigningUnderLimit(t *testing.T) {
-	requireRealFault(t, "systemd user scope 32M 限额下跑真实签发入口（对照组）")
+	requireRealFault(t, "委派 cgroup 软限下跑真实签发入口（对照组，不施加内存压力）")
 
-	run := runScope(t, "sign")
-	if run.runErr != nil {
-		t.Fatalf("对照组 scope 退出失败: err=%v exit=%d signaled=%v signal=%v\nstderr=%s",
-			run.runErr, run.exitCode, run.signaled, run.signal, run.stderr)
+	cgroupDir := createFaultCgroup(t, "ssl")
+	run := runSoftLimitHelper(t, cgroupDir, cgroupHelperSign)
+
+	assertCgroupSoftLimitEvidence(t, run, cgroupHelperSign)
+	// 对照组不施压：高水位可以为 0，但绝不能出现任何 OOM 记账。
+	if run.events.OOM != 0 || run.events.OOMKill != 0 {
+		t.Fatalf("对照组出现 OOM 事件（违反资源红线）：oom=%d oom_kill=%d\n%s",
+			run.events.OOM, run.events.OOMKill, run.events.raw)
 	}
-	assertScopeLimit(t, run)
-	if run.evidence["phase"] != "sign" {
-		t.Fatalf("对照组取证 phase=%q，期望 sign；取证：%v", run.evidence["phase"], run.evidence)
-	}
-	if !strings.Contains(run.stderr, "真实签发完成") {
-		t.Fatalf("对照组替身未打印真实签发完成标记：stderr=%s", run.stderr)
+	if run.signaled {
+		t.Fatalf("对照组 helper 被信号 %v 终止（exit=%d），违反资源红线\nstderr=%s",
+			run.signal, run.exitCode, run.stderr)
 	}
 	assertRealSignedPair(t, run.dir)
-	assertScopeGone(t, run)
+	requireCgroupEmpty(t, cgroupDir)
 
-	t.Logf("对照组：scope 内 memory.max=%s memory.swap.max=%s，真实签发成功（%s），scope=%s 已回收（%s）",
-		run.evidence["memory.max"], run.evidence["memory.swap.max"],
-		run.evidence["cert.file"], run.unit, run.elapsed.Round(1e6))
+	t.Logf("对照组：子树 memory.max=%s memory.swap.max=%s，真实签发成功（%s），exit=0；"+
+		"events high=%d oom=%d oom_kill=%d；high 是否触发=%v",
+		run.evidence["memory.max"], run.evidence["memory.swap.max"], run.evidence["cert.file"],
+		run.events.High, run.events.OOM, run.events.OOMKill, run.relaxed)
 }
 
-// TestRealCgroupOOM 是真实故障用例：同一 cgroup 内派生内存子进程，内核 OOM
-// killer 以 SIGKILL 终止它；leader 存活并记录 memory.events，最终必须满足：
-//   - 限额真实生效（memory.max=33554432 / memory.swap.max=0）；
-//   - 内核 OOM 真实发生（memory.events oom_kill ≥ 1）；
-//   - 子进程确实死于 SIGKILL（wait status signaled=killed / exit=-1）；
-//   - 真实签发在 OOM 前已完成且无半成品；
-//   - 输出可读的 OOM 诊断，且 scope 无残留。
-func TestRealCgroupOOM(t *testing.T) {
-	requireRealFault(t, "systemd user scope 32M 限额内真实 OOM（SIGKILL）")
+// TestRealCgroupThrottledSigningSurvives 是软限节流用例：helper 在完成真实签发
+// 后再分配并逐页触碰 8 MiB，内核 memory.high 真实触发节流与回收。最终必须满足：
+//   - 软限真实触发（memory.events.high ≥ 1）；
+//   - 内核没有斩杀（oom = oom_kill = 0），helper 存活到自行 exit 0（未被信号杀）；
+//   - 真实签发的证书/私钥成对落盘且可被生产 List 回读；
+//   - 子树无残留进程。
+func TestRealCgroupThrottledSigningSurvives(t *testing.T) {
+	requireRealFault(t, "委派 cgroup 软限内真实签发 + 8 MiB 分配（节流不斩杀）")
 
-	run := runScope(t, "oom-leader")
-	if run.runErr != nil {
-		t.Fatalf("OOM 用例的 leader 应存活并正常退出，实际 err=%v exit=%d signaled=%v signal=%v\nstderr=%s",
-			run.runErr, run.exitCode, run.signaled, run.signal, run.stderr)
-	}
-	assertScopeLimit(t, run)
-	if run.evidence["phase"] != "oom" {
-		t.Fatalf("OOM 取证 phase=%q，期望 oom；取证：%v", run.evidence["phase"], run.evidence)
-	}
+	cgroupDir := createFaultCgroup(t, "ssl")
+	run := runSoftLimitHelper(t, cgroupDir, cgroupHelperThrottle)
 
-	// 证据 1：内核记账，OOM 真的发生且被计为 oom_kill。
-	requireEvidenceIntAtLeast(t, run, "memory.events.oom", 1)
-	oomKill := requireEvidenceIntAtLeast(t, run, "memory.events.oom_kill", 1)
-	// 证据 2：wait status，子进程死于 SIGKILL（不是正常退出、不是 exit code 伪造）。
-	requireEvidence(t, run, "hog.signaled", "true")
-	requireEvidence(t, run, "hog.signal", "killed")
-	requireEvidence(t, run, "hog.exit_code", "-1")
-	// 证据 3：真实签发在 OOM 之前完成，产物完整可回读。
+	assertCgroupSoftLimitEvidence(t, run, cgroupHelperThrottle)
+	if run.events.High < 1 {
+		t.Fatalf("memory.events.high=%d，期望 ≥1（软限未触发，用例没有验证到节流）\n%s",
+			run.events.High, run.events.raw)
+	}
+	if run.events.OOM != 0 || run.events.OOMKill != 0 {
+		t.Fatalf("软限期间出现 OOM 事件（违反资源红线）：oom=%d oom_kill=%d\n%s",
+			run.events.OOM, run.events.OOMKill, run.events.raw)
+	}
+	// 节流不等于斩杀：helper 必须自行 exit 0，而不是死于 SIGKILL。
+	if run.signaled {
+		t.Fatalf("helper 被信号 %v 终止（exit=%d），软限演变成了被动斩杀\nstderr=%s",
+			run.signal, run.exitCode, run.stderr)
+	}
+	if run.exitCode != 0 {
+		t.Fatalf("helper exit=%d，期望 0\nstderr=%s", run.exitCode, run.stderr)
+	}
+	requireEvidence(t, run, "helper.ballast_bytes", strconv.Itoa(helperBallastBytes))
+	assertRealSignedPair(t, run.dir)
+	requireCgroupEmpty(t, cgroupDir)
+
+	t.Logf("节流证据：子树 memory.max=%s memory.swap.max=%s，high=%d oom=%d oom_kill=%d；"+
+		"helper 存活至 exit 0（观测到高水位时仍在运行=%v），真实签发=%s；子树无残留进程",
+		run.evidence["memory.max"], run.evidence["memory.swap.max"],
+		run.events.High, run.events.OOM, run.events.OOMKill, run.relaxed,
+		run.evidence["cert.file"])
+}
+
+// assertCgroupSoftLimitEvidence 断言 helper 落盘的 cgroup 与证书事实：软限路径
+// 没有设置任何硬限，真实生产签发已完成且可回读。
+func assertCgroupSoftLimitEvidence(t *testing.T, run *cgroupRun, phase string) {
+	t.Helper()
+	if run.cgroup == "" {
+		t.Fatalf("取证缺少 cgroup 路径；全部取证：%v", run.evidence)
+	}
+	requireEvidence(t, run, "phase", phase)
+	requireEvidence(t, run, "memory.max", "max")
+	requireEvidence(t, run, "memory.swap.max", "max")
 	requireEvidence(t, run, "cert.domain", "cgroup-real.example.com")
 	requireEvidence(t, run, "cert.self_signed", "true")
 	requireEvidence(t, run, "cert.count", "1")
-	assertRealSignedPair(t, run.dir)
+}
 
-	// 可读错误：leader 在 scope 内已经输出，父测试核对原文，再在报告里落一条诊断。
-	if !strings.Contains(run.stderr, "cgroup OOM") || !strings.Contains(run.stderr, "SIGKILL") {
-		t.Fatalf("缺少可读的 OOM 诊断：stderr=%s", run.stderr)
+// requireCgroupEmpty 断言软限子树内没有残留进程（helper 及其所有子进程都已退出）。
+func requireCgroupEmpty(t *testing.T, dir string) {
+	t.Helper()
+	if pids := cgroupPids(dir); len(pids) != 0 {
+		t.Fatalf("软限子树 %s 仍有残留进程：%v", dir, pids)
 	}
-	diagnosis := lastNonEmptyLine(run.stderr)
-	if !strings.Contains(diagnosis, "OOM") || !strings.Contains(diagnosis, "SIGKILL") {
-		t.Fatalf("OOM 诊断不可读：%s", diagnosis)
-	}
-	t.Logf("%s；scope 内 memory.max=%s memory.swap.max=%s，oom_kill=%s，真实签发=%s，scope=%s 无残留",
-		diagnosis, run.evidence["memory.max"], run.evidence["memory.swap.max"],
-		strconv.Itoa(oomKill), run.evidence["cert.file"], run.unit)
+}
 
-	// 证据 4：--collect 之后 scope 零残留。
-	assertScopeGone(t, run)
+// assertRealSignedPair 断言真实生产签发已完成：证书/私钥成对落盘、无临时文件
+// 残留，并能被生产 List 回读解析。
+func assertRealSignedPair(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("读取 helper 证书目录失败: %v", err)
+	}
+	certCount, keyCount, tmpCount := 0, 0, 0
+	for _, entry := range entries {
+		name := entry.Name()
+		switch {
+		case strings.HasSuffix(name, ".crt"):
+			certCount++
+		case strings.HasSuffix(name, ".key"):
+			keyCount++
+		case strings.HasPrefix(name, ".kore-ssl-") && strings.HasSuffix(name, ".tmp"):
+			tmpCount++
+		}
+		if entry.IsDir() {
+			continue
+		}
+		info, statErr := entry.Info()
+		if statErr != nil {
+			t.Fatalf("读取 %s 元数据失败: %v", name, statErr)
+		}
+		if info.Size() == 0 {
+			t.Fatalf("证书目录存在空文件 %s", name)
+		}
+	}
+	if certCount != 1 || keyCount != 1 || tmpCount != 0 {
+		t.Fatalf("真实签发应得到 1 证书 + 1 私钥、无 .tmp，实际 crt=%d key=%d tmp=%d（entries=%v）",
+			certCount, keyCount, tmpCount, entries)
+	}
+	svc := certs.NewService(certs.Options{Dir: dir})
+	list, perr := svc.List()
+	if perr != nil {
+		t.Fatalf("生产 List 回读 helper 证书失败: %v", perr)
+	}
+	if list.Count != 1 || !list.Certs[0].SelfSigned || list.Certs[0].Domain != "cgroup-real.example.com" {
+		t.Fatalf("生产 List 回读结果不符: %+v", list)
+	}
 }
